@@ -1,0 +1,232 @@
+"""SQLite storage layer for reqlex.
+
+Stores files + their packed embedding vectors, the cluster tree, and the
+file->cluster membership. Vector similarity search uses the `sqlite-vec`
+extension; if that extension cannot be loaded we fall back to computing
+cosine similarity in Python and surface the limitation loudly rather than
+silently degrading.
+"""
+
+import sqlite3
+import time
+from pathlib import Path
+from typing import Optional
+
+from . import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    filepath TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
+    file_type TEXT,
+    size_bytes INTEGER,
+    last_modified REAL,
+    last_accessed REAL,
+    indexed_at REAL,
+    embedding_model TEXT NOT NULL,
+    embedding BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clusters (
+    id INTEGER PRIMARY KEY,
+    parent_cluster_id INTEGER REFERENCES clusters(id),
+    label TEXT,
+    file_pattern TEXT,
+    created_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS file_clusters (
+    file_id INTEGER REFERENCES files(id),
+    cluster_id INTEGER REFERENCES clusters(id),
+    PRIMARY KEY (file_id, cluster_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_path ON files(filepath);
+CREATE INDEX IF NOT EXISTS idx_files_hash ON files(content_hash, embedding_model);
+CREATE INDEX IF NOT EXISTS idx_clusters_parent ON clusters(parent_cluster_id);
+"""
+
+VEC_TABLE = "vec_items"
+
+
+def _try_load_vec(conn: sqlite3.Connection) -> bool:
+    try:
+        import sqlite_vec  # noqa: F401
+    except Exception:
+        return False
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return True
+    except Exception:
+        return False
+
+
+class Store:
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.db_file = config.db_path(self.folder)
+        self.db_file.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_file))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        self.vec_available = _try_load_vec(self.conn)
+        self.conn.executescript(SCHEMA)
+        if self.vec_available:
+            self.conn.execute(
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {VEC_TABLE} USING vec0("
+                f"file_id INTEGER PRIMARY KEY, "
+                f"embedding FLOAT[{config.EMBEDDING_DIM}] distance_metric=cosine)"
+            )
+        self.conn.commit()
+
+    # -- files -------------------------------------------------------------
+    def get_file_by_path(self, filepath: str) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM files WHERE filepath = ?", (filepath,)
+        ).fetchone()
+
+    def get_file_by_hash(self, content_hash: str, model: str) -> Optional[bytes]:
+        """Reuse an existing embedding for identical content under the same model.
+
+        This is the cache key: content_hash + embedding_model, NOT filepath. A
+        moved/renamed file with unchanged content reuses the stored vector.
+        """
+        row = self.conn.execute(
+            "SELECT embedding FROM files WHERE content_hash = ? AND embedding_model = ? "
+            "LIMIT 1",
+            (content_hash, model),
+        ).fetchone()
+        return row["embedding"] if row else None
+
+    def upsert_file(
+        self,
+        filepath: str,
+        content_hash: str,
+        file_type: str,
+        size_bytes: int,
+        last_modified: float,
+        embedding_model: str,
+        embedding: bytes,
+    ) -> int:
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO files("
+            "filepath, content_hash, file_type, size_bytes, last_modified, "
+            "last_accessed, indexed_at, embedding_model, embedding) "
+            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(filepath) DO UPDATE SET "
+            "content_hash=excluded.content_hash, file_type=excluded.file_type, "
+            "size_bytes=excluded.size_bytes, last_modified=excluded.last_modified, "
+            "indexed_at=excluded.indexed_at, embedding_model=excluded.embedding_model, "
+            "embedding=excluded.embedding",
+            (
+                filepath,
+                content_hash,
+                file_type,
+                size_bytes,
+                last_modified,
+                now,
+                now,
+                embedding_model,
+                embedding,
+            ),
+        )
+        fid = self.conn.execute(
+            "SELECT id FROM files WHERE filepath = ?", (filepath,)
+        ).fetchone()["id"]
+        self._upsert_vec(fid, embedding)
+        return fid
+
+    def delete_file(self, filepath: str) -> None:
+        row = self.conn.execute(
+            "SELECT id FROM files WHERE filepath = ?", (filepath,)
+        ).fetchone()
+        if not row:
+            return
+        fid = row["id"]
+        self.conn.execute("DELETE FROM file_clusters WHERE file_id = ?", (fid,))
+        self.conn.execute("DELETE FROM files WHERE id = ?", (fid,))
+        if self.vec_available:
+            self.conn.execute(f"DELETE FROM {VEC_TABLE} WHERE file_id = ?", (fid,))
+
+    def all_filepaths(self):
+        return [r["filepath"] for r in self.conn.execute("SELECT filepath FROM files")]
+
+    def _upsert_vec(self, file_id: int, embedding: bytes) -> None:
+        if not self.vec_available:
+            return
+        # vec0 does not honor INSERT OR REPLACE on its primary key, so delete
+        # then insert to get correct upsert semantics.
+        self.conn.execute(f"DELETE FROM {VEC_TABLE} WHERE file_id = ?", (file_id,))
+        self.conn.execute(
+            f"INSERT INTO {VEC_TABLE}(file_id, embedding) VALUES(?, ?)",
+            (file_id, embedding),
+        )
+
+    # -- clusters ----------------------------------------------------------
+    def clear_clusters(self) -> None:
+        self.conn.execute("DELETE FROM file_clusters")
+        self.conn.execute("DELETE FROM clusters")
+
+    def insert_cluster(
+        self,
+        parent_id: Optional[int],
+        label: Optional[str],
+        file_pattern: Optional[str],
+        file_ids: list[int],
+    ) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO clusters(parent_cluster_id, label, file_pattern, created_at) "
+            "VALUES(?,?,?,?)",
+            (parent_id, label, file_pattern, time.time()),
+        )
+        cid = cur.lastrowid
+        for fid in file_ids:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO file_clusters(file_id, cluster_id) VALUES(?, ?)",
+                (fid, cid),
+            )
+        return cid
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.commit()
+        self.conn.close()
+
+    # -- vector search -----------------------------------------------------
+    def search(self, query_vec: bytes, k: int):
+        """Return list of (file_id, score) where score is cosine similarity 0..1.
+
+        Uses sqlite-vec KNN when available, else a Python cosine fallback over
+        the BLOB vectors stored in `files`.
+        """
+        if self.vec_available:
+            rows = self.conn.execute(
+                f"SELECT file_id, distance FROM {VEC_TABLE} "
+                f"WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
+                (query_vec, k),
+            ).fetchall()
+            # sqlite-vec cosine distance: similarity = 1 - distance
+            return [(r["file_id"], 1.0 - r["distance"]) for r in rows]
+
+        # Fallback: cosine over stored blobs.
+        q = _unpack(query_vec)
+        results = []
+        for r in self.conn.execute("SELECT id, embedding FROM files"):
+            v = _unpack(r["embedding"])
+            denom = (q * q).sum() ** 0.5 * (v * v).sum() ** 0.5
+            sim = float((q * v).sum() / denom) if denom > 0 else 0.0
+            results.append((r["id"], sim))
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results[:k]
+
+
+def _unpack(blob: bytes):
+    import numpy as np
+
+    return np.frombuffer(blob, dtype=np.float32)

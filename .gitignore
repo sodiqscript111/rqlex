@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local index data (SQLite + vectors). Recreated by `reqlex index`.
+.rqlex/
+*.db
+
+# Secrets / local config
+.env
