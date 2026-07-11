@@ -13,8 +13,13 @@ from .db import Store
 logger = logging.getLogger("reqlex")
 
 
-def search(folder, embedder, query: str, top_k: int = 10) -> list[tuple[str, float]]:
-    store = Store(Path(folder))
+def search(folder, embedder, query: str, top_k: int = 10, store=None) -> list[tuple[str, float]]:
+    """Natural-language search. If `store` is provided it is used as-is (e.g. a
+    read-only connection owned by the caller) and NOT closed here."""
+    own_store = store is None
+    store = store if own_store else store
+    if own_store:
+        store = Store(Path(folder))
     try:
         if store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0:
             logger.warning("No indexed files. Run `reqlex index <folder>` first.")
@@ -27,4 +32,5 @@ def search(folder, embedder, query: str, top_k: int = 10) -> list[tuple[str, flo
         }
         return [(paths.get(fid, "?"), float(score)) for fid, score in ranked]
     finally:
-        store.close()
+        if own_store:
+            store.close()

@@ -65,21 +65,30 @@ def _try_load_vec(conn: sqlite3.Connection) -> bool:
 
 
 class Store:
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, readonly: bool = False):
         self.folder = Path(folder)
+        self.readonly = readonly
         self.db_file = config.db_path(self.folder)
-        self.db_file.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_file))
+        if readonly:
+            # Hard read-only guarantee: open the existing file in RO mode so the
+            # connection physically cannot write. Fails loudly if no index exists.
+            if not self.db_file.exists():
+                raise FileNotFoundError(f"no index at {self.db_file}")
+            self.conn = sqlite3.connect(f"file:{self.db_file}?mode=ro", uri=True)
+        else:
+            self.db_file.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(self.db_file))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = OFF")
         self.vec_available = _try_load_vec(self.conn)
-        self.conn.executescript(SCHEMA)
-        if self.vec_available:
-            self.conn.execute(
-                f"CREATE VIRTUAL TABLE IF NOT EXISTS {VEC_TABLE} USING vec0("
-                f"file_id INTEGER PRIMARY KEY, "
-                f"embedding FLOAT[{config.EMBEDDING_DIM}] distance_metric=cosine)"
-            )
+        if not readonly:
+            self.conn.executescript(SCHEMA)
+            if self.vec_available:
+                self.conn.execute(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS {VEC_TABLE} USING vec0("
+                    f"file_id INTEGER PRIMARY KEY, "
+                    f"embedding FLOAT[{config.EMBEDDING_DIM}] distance_metric=cosine)"
+                )
         self.conn.commit()
 
     # -- files -------------------------------------------------------------
@@ -193,6 +202,15 @@ class Store:
 
     def commit(self) -> None:
         self.conn.commit()
+
+    def files_for_cluster(self, cluster_id: int) -> list:
+        """Files directly assigned to a cluster (join file_clusters -> files)."""
+        return self.conn.execute(
+            "SELECT f.filepath, f.size_bytes FROM files f "
+            "JOIN file_clusters fc ON fc.file_id = f.id "
+            "WHERE fc.cluster_id = ? ORDER BY f.filepath",
+            (cluster_id,),
+        ).fetchall()
 
     def close(self) -> None:
         self.conn.commit()

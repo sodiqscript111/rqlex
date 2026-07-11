@@ -9,6 +9,15 @@ from .db import Store
 
 logger = logging.getLogger("reqlex")
 
+try:
+    from rich.console import Console
+    from rich.text import Text
+    from rich.tree import Tree
+
+    _RICH_AVAILABLE = True
+except Exception:  # pragma: no cover - rich is an optional display dependency
+    _RICH_AVAILABLE = False
+
 MAX_PATH_LEN = 90
 
 
@@ -25,7 +34,19 @@ def _clip(s: str, max_len: int = MAX_PATH_LEN) -> str:
     if len(s) <= max_len:
         return s
     keep = max_len // 2 - 1
-    return s[:keep] + "\u2026" + s[-keep:]
+    return s[:keep] + "..." + s[-keep:]
+
+
+def _truncate_words(text: str, width: int) -> str:
+    """Truncate to `width` chars, breaking on the nearest word boundary, `…`."""
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return "\u2026"
+    cut = text[: width - 1].rsplit(" ", 1)[0].rstrip()
+    if not cut:  # single long token with no space to break on
+        cut = text[: width - 1]
+    return cut + "\u2026"
 
 
 def load_tree(store: Store, root: Optional[Path] = None) -> list[dict]:
@@ -81,13 +102,14 @@ def _has_parent(store: Store, cid: int) -> bool:
 def _label_of(node: dict) -> str:
     if node.get("label"):
         return node["label"]
-    if node.get("file_pattern"):
-        return node["file_pattern"]
+    pattern = node.get("file_pattern")
+    if pattern:
+        return f"[unlabeled] ({pattern})"
     if node["files"]:
         from pathlib import Path
 
-        return Path(node["files"][0]).name
-    return "(unlabeled)"
+        return f"[unlabeled] {Path(node['files'][0]).name}"
+    return "[unlabeled]"
 
 
 def _descendant_file_count(node: dict) -> int:
@@ -104,20 +126,29 @@ def _count_tag(node: dict) -> str:
     return f"  ({n} file{'s' if n != 1 else ''})"
 
 
+def render_top_level(roots: list[dict]) -> str:
+    """One line per top-level cluster -- readable in a terminal."""
+    lines = []
+    for i, r in enumerate(roots, 1):
+        count = _descendant_file_count(r)
+        lines.append(f"{i:>3}. {_label_of(r)}  ({count} files)")
+    return "\n".join(lines)
+
+
 def render_text(roots: list[dict]) -> str:
     lines: list[str] = []
 
     def walk(node: dict, prefix: str, is_last: bool) -> None:
-        connector = "└── " if is_last else "├── "
+        connector = "`-- " if is_last else "|-- "
         tag = _count_tag(node)
         lines.append(f"{prefix}{connector}{_label_of(node)}{tag}")
-        child_prefix = prefix + ("    " if is_last else "│   ")
+        child_prefix = prefix + ("    " if is_last else "|   ")
         children = node["children"]
         files = node["files"]
         for i, child in enumerate(children):
             walk(child, child_prefix, i == len(children) - 1 and not files)
         for i, f in enumerate(files):
-            connector = "└── " if (i == len(files) - 1) else "├── "
+            connector = "`-- " if (i == len(files) - 1) else "|-- "
             lines.append(f"{child_prefix}{connector}{_clip(f)}")
 
     for i, root in enumerate(roots):
@@ -129,6 +160,41 @@ def render_text(roots: list[dict]) -> str:
         for j, child in enumerate(children):
             walk(child, "", j == len(children) - 1 and not files)
         for j, f in enumerate(files):
-            connector = "└── " if (j == len(files) - 1) else "├── "
+            connector = "`-- " if (j == len(files) - 1) else "|-- "
             lines.append(f"{connector}{_clip(f)}")
     return "\n".join(lines)
+
+
+def _rich_label(node: dict, width: int) -> "Text":
+    """Build a rich Text: label (bold if labeled, red if unlabeled) + dim count."""
+    t = Text()
+    labeled = bool(node.get("label"))
+    t.append(_truncate_words(_label_of(node), width), style="bold" if labeled else "red")
+    n = _descendant_file_count(node)
+    if n:
+        t.append(f"  ({n} file{'s' if n != 1 else ''})", style="dim")
+    return t
+
+
+def _add_rich_node(parent: "Tree", node: dict, width: int, top_level: bool) -> None:
+    branch = parent.add(_rich_label(node, width))
+    if top_level:
+        return
+    for child in node["children"]:
+        _add_rich_node(branch, child, width, top_level)
+    for f in node["files"]:
+        branch.add(Text(_clip(f), style="cyan"))
+
+
+def print_rich(roots: list[dict], width: int = 80, top_level: bool = False) -> None:
+    """Render the cluster tree with rich (Unicode box-drawing + color)."""
+    if not _RICH_AVAILABLE:
+        # Hard fallback if rich is somehow missing: ASCII renderer.
+        click_echo = __import__("click").echo
+        click_echo(render_top_level(roots) if top_level else render_text(roots))
+        return
+    console = Console()
+    tree = Tree("[bold]reqlex clusters[/bold]")
+    for root in roots:
+        _add_rich_node(tree, root, width, top_level)
+    console.print(tree)

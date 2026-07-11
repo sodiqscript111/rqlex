@@ -110,7 +110,12 @@ def cluster(folder: str, threshold: float, labeler: str, model: str | None,
 
 @cli.command()
 @click.option("--folder", type=click.Path(exists=True), default=".", show_default=True)
-def tree(folder: str):
+@click.option("--top-level", is_flag=True, help="Show only top-level clusters.")
+@click.option("--width", type=int, default=80, show_default=True,
+              help="Max cluster-label width (word-boundary truncated, ellipsis appended).")
+@click.option("--ascii", "use_ascii", is_flag=True,
+              help="Use the plain-ASCII renderer instead of rich (Unicode tree).")
+def tree(folder: str, top_level: bool, width: int, use_ascii: bool):
     """Render the labeled cluster tree to the terminal."""
     from .db import Store
 
@@ -122,7 +127,13 @@ def tree(folder: str):
     if not roots:
         click.echo("No clusters yet. Run `reqlex cluster` first.")
         return
-    click.echo(tree_mod.render_text(roots))
+    if use_ascii:
+        if top_level:
+            click.echo(tree_mod.render_top_level(roots))
+        else:
+            click.echo(tree_mod.render_text(roots))
+    else:
+        tree_mod.print_rich(roots, width=width, top_level=top_level)
 
 
 @cli.command()
@@ -149,6 +160,22 @@ def export(folder: str, fmt: str, output: str):
     """Dump the cluster tree to a JSON or Markdown file."""
     content = exporter.export(Path(folder), fmt, output)
     click.echo(f"Exported {fmt} tree ({len(content)} bytes) to {output}")
+
+
+@cli.command()
+@click.option("--folder", type=click.Path(exists=True), default=".", show_default=True)
+def browse(folder: str):
+    """Open an interactive TUI to browse clusters and their files (read-only)."""
+    from .browse import BrowseApp
+    from .db import Store
+
+    db_file = config.db_path(Path(folder))
+    if not db_file.exists():
+        raise click.ClickException(
+            f"No index found for {folder}. Run `reqlex index` first."
+        )
+    store = Store(Path(folder), readonly=True)
+    BrowseApp(Path(folder), store).run()
 
 
 if __name__ == "__main__":
