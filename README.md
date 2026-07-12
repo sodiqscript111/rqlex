@@ -74,6 +74,16 @@ reqlex search --folder "C:\path\to\my-project" "docker deployment config"
 reqlex browse --folder "C:\path\to\my-project"
 ```
 
+### One-shot: `reqlex organize`
+
+If you just want to point at a folder and have it indexed + clustered + labeled
+in a single command, use `organize` (it runs the `index` and `cluster` steps
+above back-to-back):
+
+```bash
+reqlex organize --folder "C:\path\to\my-project"
+```
+
 ---
 
 ## Commands
@@ -87,6 +97,19 @@ content + model) are reused from cache; only new or modified files are embedded.
 ```bash
 reqlex index --folder FOLDER
 ```
+
+### `reqlex organize`
+
+Index, cluster, and label `FOLDER` in one step — a convenience wrapper around
+`reqlex index` followed by `reqlex cluster`. Accepts the same options as
+`cluster` (`--threshold`, `--labeler`, `--model`, `--openai-key`, `--no-label`).
+
+```bash
+reqlex organize --folder FOLDER [--threshold 0.6] [--labeler ollama] [--no-label]
+```
+
+`index` is incremental, so re-running `organize` on the same folder only embeds
+new or changed files.
 
 ### `reqlex cluster`
 

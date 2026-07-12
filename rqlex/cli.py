@@ -17,6 +17,36 @@ def _embedder() -> LocalEmbedder:
     return LocalEmbedder(config.EMBEDDING_MODEL)
 
 
+def _build_labeler(labeler: str, model: str | None, openai_key: str | None):
+    """Construct a Labeler from CLI choices, or None for 'none'/'--no-label'.
+
+    Raises click.ClickException on misconfiguration (e.g. missing OpenAI key),
+    so callers stay thin and consistent.
+    """
+    if labeler == "none":
+        return None
+    if labeler == "ollama":
+        m = model or config.OLLAMA_MODEL
+        return OllamaLabeler(model=m)
+    if labeler == "openai":
+        from .openai_labeler import OpenAILabeler, OpenAIUnavailable
+
+        m = model or "gpt-4o-mini"
+        if not openai_key:
+            raise click.ClickException(
+                "OpenAI labeler requires --openai-key or the OPENAI_API_KEY env var."
+            )
+        try:
+            return OpenAILabeler(api_key=openai_key, model=m)
+        except OpenAIUnavailable as exc:
+            raise click.ClickException(str(exc)) from exc
+    if labeler == "fake":
+        from .labeler import FakeLabeler
+
+        return FakeLabeler()
+    raise click.ClickException(f"Unknown labeler: {labeler}")
+
+
 @click.group()
 @click.option("--verbose", is_flag=True, help="Enable debug logging.")
 def cli(verbose: bool):
@@ -67,30 +97,7 @@ def cluster(folder: str, threshold: float, labeler: str, model: str | None,
             openai_key: str | None, no_label: bool):
     """Run hierarchical clustering (+ labeling) over indexed files."""
     log = get_logger()
-    if no_label:
-        labeler = "none"
-
-    lab = None
-    if labeler == "ollama":
-        m = model or config.OLLAMA_MODEL
-        lab = OllamaLabeler(model=m)
-    elif labeler == "openai":
-        from .openai_labeler import OpenAILabeler, OpenAIUnavailable
-
-        m = model or "gpt-4o-mini"
-        if not openai_key:
-            raise click.ClickException(
-                "OpenAI labeler requires --openai-key or the OPENAI_API_KEY env var."
-            )
-        try:
-            lab = OpenAILabeler(api_key=openai_key, model=m)
-        except OpenAIUnavailable as exc:
-            raise click.ClickException(str(exc)) from exc
-    elif labeler == "fake":
-        from .labeler import FakeLabeler
-
-        lab = FakeLabeler()
-
+    lab = _build_labeler("none" if no_label else labeler, model, openai_key)
     try:
         stats = run_clustering(Path(folder), lab, threshold)
     except (OllamaUnavailable, OpenAIUnavailable) as exc:
@@ -103,6 +110,51 @@ def cluster(folder: str, threshold: float, labeler: str, model: str | None,
     )
     if not stats["nested"]:
         log.warning(
+            "Result is flat (no sub-clusters). Lower --threshold to merge more, "
+            "or raise it for fewer merges."
+        )
+
+
+@cli.command()
+@click.option("--folder", type=click.Path(exists=True), default=".", show_default=True)
+@click.option("--threshold", type=float, default=config.DEFAULT_DISTANCE_THRESHOLD,
+              show_default=True, help="Cosine distance threshold for merging.")
+@click.option("--labeler", type=click.Choice(["ollama", "openai", "fake", "none"]),
+              default="ollama", show_default=True,
+              help="Which backend produces cluster labels.")
+@click.option("--model", default=None,
+              help="Model name (Ollama or OpenAI). Defaults per backend.")
+@click.option("--openai-key", default=None, envvar="OPENAI_API_KEY",
+              help="OpenAI API key (or set OPENAI_API_KEY). Never stored in source.")
+@click.option("--no-label", is_flag=True, help="Cluster only; skip LLM labeling.")
+def organize(folder: str, threshold: float, labeler: str, model: str | None,
+             openai_key: str | None, no_label: bool):
+    """Index, cluster, and label FOLDER in one step (point at a folder and go)."""
+    # 1) Index (incremental; reuses cached embeddings on re-runs).
+    embedder = _embedder()
+    idx = index_folder(Path(folder), embedder)
+    click.echo(
+        f"Indexed {Path(folder)}: {idx['indexed']} embedded, {idx['reused']} reused, "
+        f"{idx['skipped_unchanged']} unchanged, {idx['skipped_unsupported']} unsupported."
+    )
+    if idx["indexed"] == 0 and idx["reused"] == 0:
+        click.echo("No embeddable files found in this folder.")
+        return
+
+    # 2) Cluster + label (same pipeline as `reqlex cluster`).
+    lab = _build_labeler("none" if no_label else labeler, model, openai_key)
+    try:
+        stats = run_clustering(Path(folder), lab, threshold)
+    except (OllamaUnavailable, OpenAIUnavailable) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(
+        f"Organized: {stats['clusters']} clusters "
+        f"({stats['labeled']} labeled, {stats['top_level']} top-level), "
+        f"nested={stats['nested']}. Try `reqlex browse --folder '{folder}'`."
+    )
+    if not stats["nested"]:
+        get_logger().warning(
             "Result is flat (no sub-clusters). Lower --threshold to merge more, "
             "or raise it for fewer merges."
         )
