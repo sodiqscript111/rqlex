@@ -9,6 +9,7 @@ silently degrading.
 
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -48,6 +49,19 @@ CREATE INDEX IF NOT EXISTS idx_clusters_parent ON clusters(parent_cluster_id);
 """
 
 VEC_TABLE = "vec_items"
+
+
+@dataclass
+class IndexedFile:
+    """A file and its computed embedding, the unit passed to ``upsert_file``."""
+
+    filepath: str
+    content_hash: str
+    file_type: str
+    size_bytes: int
+    last_modified: float
+    embedding_model: str
+    embedding: bytes
 
 
 def _try_load_vec(conn: sqlite3.Connection) -> bool:
@@ -97,7 +111,7 @@ class Store:
             "SELECT * FROM files WHERE filepath = ?", (filepath,)
         ).fetchone()
 
-    def get_file_by_hash(self, content_hash: str, model: str) -> Optional[bytes]:
+    def get_embedding_by_hash(self, content_hash: str, model: str) -> Optional[bytes]:
         """Reuse an existing embedding for identical content under the same model.
 
         This is the cache key: content_hash + embedding_model, NOT filepath. A
@@ -110,16 +124,7 @@ class Store:
         ).fetchone()
         return row["embedding"] if row else None
 
-    def upsert_file(
-        self,
-        filepath: str,
-        content_hash: str,
-        file_type: str,
-        size_bytes: int,
-        last_modified: float,
-        embedding_model: str,
-        embedding: bytes,
-    ) -> int:
+    def upsert_file(self, f: IndexedFile) -> int:
         now = time.time()
         self.conn.execute(
             "INSERT INTO files("
@@ -132,21 +137,21 @@ class Store:
             "indexed_at=excluded.indexed_at, embedding_model=excluded.embedding_model, "
             "embedding=excluded.embedding",
             (
-                filepath,
-                content_hash,
-                file_type,
-                size_bytes,
-                last_modified,
+                f.filepath,
+                f.content_hash,
+                f.file_type,
+                f.size_bytes,
+                f.last_modified,
                 now,
                 now,
-                embedding_model,
-                embedding,
+                f.embedding_model,
+                f.embedding,
             ),
         )
         fid = self.conn.execute(
-            "SELECT id FROM files WHERE filepath = ?", (filepath,)
+            "SELECT id FROM files WHERE filepath = ?", (f.filepath,)
         ).fetchone()["id"]
-        self._upsert_vec(fid, embedding)
+        self._upsert_vec(fid, f.embedding)
         return fid
 
     def delete_file(self, filepath: str) -> None:
@@ -159,19 +164,56 @@ class Store:
         self.conn.execute("DELETE FROM file_clusters WHERE file_id = ?", (fid,))
         self.conn.execute("DELETE FROM files WHERE id = ?", (fid,))
         if self.vec_available:
-            self.conn.execute(f"DELETE FROM {VEC_TABLE} WHERE file_id = ?", (fid,))
+            self.conn.execute("DELETE FROM vec_items WHERE file_id = ?", (fid,))
 
-    def all_filepaths(self):
+    def all_filepaths(self) -> list[str]:
         return [r["filepath"] for r in self.conn.execute("SELECT filepath FROM files")]
+
+    # -- read helpers (keep raw SQL behind the Store boundary) ------------
+    def file_count(self) -> int:
+        """Number of indexed files."""
+        return self.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+
+    def cluster_count(self) -> int:
+        """Number of stored clusters."""
+        return self.conn.execute("SELECT COUNT(*) FROM clusters").fetchone()[0]
+
+    def all_files(self) -> list[sqlite3.Row]:
+        """Every (id, filepath) pair, used to map results back to paths."""
+        return self.conn.execute("SELECT id, filepath FROM files").fetchall()
+
+    def file_path(self, file_id: int) -> Optional[str]:
+        """Resolve a single file id to its path, or None if absent."""
+        row = self.conn.execute(
+            "SELECT filepath FROM files WHERE id = ?", (file_id,)
+        ).fetchone()
+        return row["filepath"] if row else None
+
+    def file_embeddings(self) -> list[tuple[int, bytes]]:
+        """All (file_id, packed_vector) pairs for clustering/search."""
+        return [
+            (r["id"], r["embedding"])
+            for r in self.conn.execute("SELECT id, embedding FROM files")
+        ]
+
+    def iter_clusters(self) -> list[sqlite3.Row]:
+        """All cluster rows (id, parent, label, pattern) for tree assembly."""
+        return self.conn.execute(
+            "SELECT id, parent_cluster_id, label, file_pattern FROM clusters"
+        ).fetchall()
+
+    def file_cluster_members(self) -> list[sqlite3.Row]:
+        """All (file_id, cluster_id) membership rows."""
+        return self.conn.execute("SELECT file_id, cluster_id FROM file_clusters").fetchall()
 
     def _upsert_vec(self, file_id: int, embedding: bytes) -> None:
         if not self.vec_available:
             return
         # vec0 does not honor INSERT OR REPLACE on its primary key, so delete
         # then insert to get correct upsert semantics.
-        self.conn.execute(f"DELETE FROM {VEC_TABLE} WHERE file_id = ?", (file_id,))
+        self.conn.execute("DELETE FROM vec_items WHERE file_id = ?", (file_id,))
         self.conn.execute(
-            f"INSERT INTO {VEC_TABLE}(file_id, embedding) VALUES(?, ?)",
+            "INSERT INTO vec_items(file_id, embedding) VALUES(?, ?)",
             (file_id, embedding),
         )
 
@@ -203,7 +245,7 @@ class Store:
     def commit(self) -> None:
         self.conn.commit()
 
-    def files_for_cluster(self, cluster_id: int) -> list:
+    def files_for_cluster(self, cluster_id: int) -> list[sqlite3.Row]:
         """Files directly assigned to a cluster (join file_clusters -> files)."""
         return self.conn.execute(
             "SELECT f.filepath, f.size_bytes FROM files f "
@@ -217,7 +259,7 @@ class Store:
         self.conn.close()
 
     # -- vector search -----------------------------------------------------
-    def search(self, query_vec: bytes, k: int):
+    def search(self, query_vec: bytes, k: int) -> list[tuple[int, float]]:
         """Return list of (file_id, score) where score is cosine similarity 0..1.
 
         Uses sqlite-vec KNN when available, else a Python cosine fallback over
@@ -225,8 +267,8 @@ class Store:
         """
         if self.vec_available:
             rows = self.conn.execute(
-                f"SELECT file_id, distance FROM {VEC_TABLE} "
-                f"WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
+                "SELECT file_id, distance FROM vec_items "
+                "WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
                 (query_vec, k),
             ).fetchall()
             # sqlite-vec cosine distance: similarity = 1 - distance
@@ -244,7 +286,7 @@ class Store:
         return results[:k]
 
 
-def _unpack(blob: bytes):
+def _unpack(blob: bytes) -> "np.ndarray":
     import numpy as np
 
     return np.frombuffer(blob, dtype=np.float32)

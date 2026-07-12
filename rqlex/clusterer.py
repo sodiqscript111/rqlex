@@ -28,6 +28,11 @@ logger = logging.getLogger("reqlex")
 
 class Labeler(Protocol):
     def label(self, context: str) -> str:
+        """Return a short label derived from ``context``.
+
+        Implementations may raise ``LabelerUnavailable`` (or another
+        ``RuntimeError`` subclass) when the backend is unreachable.
+        """
         ...
 
 
@@ -50,11 +55,9 @@ def _build_context_for_paths(paths: list[str], max_files: int = 15) -> str:
 def _shared_pattern(file_ids: list[int], store: Store) -> Optional[str]:
     names = []
     for fid in file_ids:
-        row = store.conn.execute(
-            "SELECT filepath FROM files WHERE id = ?", (fid,)
-        ).fetchone()
-        if row:
-            names.append(Path(row["filepath"]).name)
+        filepath = store.file_path(fid)
+        if filepath:
+            names.append(Path(filepath).name)
     if not names:
         return None
     exts = {Path(n).suffix for n in names}
@@ -63,17 +66,17 @@ def _shared_pattern(file_ids: list[int], store: Store) -> Optional[str]:
     return None
 
 
-def run_clustering(folder, labeler: Optional[Labeler], threshold: float) -> dict:
+def run_clustering(folder: str | Path, labeler: Optional[Labeler], threshold: float) -> dict:
     store = Store(Path(folder))
     try:
-        rows = store.conn.execute("SELECT id, embedding FROM files").fetchall()
+        rows = store.file_embeddings()
         if not rows:
             logger.warning("No indexed files to cluster. Run `reqlex index` first.")
             return {"clusters": 0, "labeled": 0, "nested": False, "top_level": 0}
 
-        file_ids = [r["id"] for r in rows]
+        file_ids = [r[0] for r in rows]
         X = np.stack(
-            [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows]
+            [np.frombuffer(r[1], dtype=np.float32) for r in rows]
         )
         n = len(file_ids)
         store.clear_clusters()
@@ -138,10 +141,7 @@ def run_clustering(folder, labeler: Optional[Labeler], threshold: float) -> dict
 
         # Pre-fetch file paths once so concurrent labeling doesn't share the
         # SQLite connection across threads.
-        fid_to_path = {
-            r["id"]: r["filepath"]
-            for r in store.conn.execute("SELECT id, filepath FROM files")
-        }
+        fid_to_path = {r["id"]: r["filepath"] for r in store.all_files()}
 
         def context_for(nid: int) -> str:
             paths = [fid_to_path.get(f, "?") for f in descendant_files(nid)]
@@ -155,12 +155,12 @@ def run_clustering(folder, labeler: Optional[Labeler], threshold: float) -> dict
         if labeler is not None and top_nodes:
             import concurrent.futures
 
-            def _do(node: dict):
+            def _label_node(node: dict):
                 lab = labeler.label(context_for(node["nid"])) or ""
                 return node["nid"], lab
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                for nid, lab in ex.map(_do, top_nodes):
+                for nid, lab in ex.map(_label_node, top_nodes):
                     if lab:
                         labels[nid] = lab
 
@@ -185,7 +185,7 @@ def run_clustering(folder, labeler: Optional[Labeler], threshold: float) -> dict
         for r in roots:
             store_node(r, None, True)
 
-        total = store.conn.execute("SELECT COUNT(*) FROM clusters").fetchone()[0]
+        total = store.cluster_count()
         nested = len(roots) > 1 or (roots and not roots[0]["leaf"])
         store.commit()
         return {

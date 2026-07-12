@@ -15,10 +15,18 @@ dependencies = [
     "sqlite-vec",
     "rich==15.0.0",
     "textual==8.2.8",
+    "pyperclip",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest"]
 
 [project.scripts]
 reqlex = "rqlex.cli:cli"
 
 [tool.setuptools]
 packages = ["rqlex"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

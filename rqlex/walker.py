@@ -26,7 +26,7 @@ SKIP_DIRS = {
 }
 
 
-def walk(folder) -> Iterator[Path]:
+def walk(folder: str | Path) -> Iterator[Path]:
     root = Path(folder)
     if not root.exists():
         raise FileNotFoundError(f"Folder does not exist: {root}")
