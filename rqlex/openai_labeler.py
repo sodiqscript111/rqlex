@@ -9,12 +9,15 @@ is supplied at call time and is never stored in source.
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from .labeler import LabelerUnavailable
 
 logger = logging.getLogger("reqlex")
 
 
-class OpenAIUnavailable(RuntimeError):
+class OpenAIUnavailable(LabelerUnavailable):
     pass
 
 
@@ -54,6 +57,12 @@ class OpenAILabeler:
                 "max_tokens": 64,
             }
         ).encode("utf-8")
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https"):
+            raise OpenAIUnavailable(
+                f"Refusing to contact non-HTTP OpenAI URL: {self.url!r}. "
+                "Only http/https endpoints are allowed."
+            )
         req = urllib.request.Request(
             self.url,
             data=payload,

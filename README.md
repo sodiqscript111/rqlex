@@ -290,7 +290,6 @@ rqlex/
 ├── browse.py         # textual interactive TUI
 ├── exporter.py       # JSON / Markdown export
 ├── config.py         # Constants
-├── protocols.py      # Typing protocols
 └── logutil.py        # Logging setup
 ```
 

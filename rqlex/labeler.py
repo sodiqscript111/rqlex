@@ -8,6 +8,7 @@ silently skip labeling.
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -16,7 +17,11 @@ from . import config
 logger = logging.getLogger("reqlex")
 
 
-class OllamaUnavailable(RuntimeError):
+class LabelerUnavailable(RuntimeError):
+    """Raised by any Labeler backend when it cannot produce a label."""
+
+
+class OllamaUnavailable(LabelerUnavailable):
     pass
 
 
@@ -46,6 +51,12 @@ class OllamaLabeler:
         self.timeout = timeout
 
     def label(self, context: str) -> str:
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https"):
+            raise OllamaUnavailable(
+                f"Refusing to contact non-HTTP Ollama URL: {self.url!r}. "
+                "Only http/https endpoints are allowed."
+            )
         prompt = build_label_prompt(context)
         payload = json.dumps(
             {"model": self.model, "prompt": prompt, "stream": False}

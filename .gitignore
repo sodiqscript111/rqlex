@@ -16,3 +16,6 @@ venv/
 
 # Secrets / local config
 .env
+
+# desloppify local state (scan plans, scores, review packets)
+.desloppify/
