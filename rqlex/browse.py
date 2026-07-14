@@ -6,10 +6,13 @@ reimplemented); file lists come from Store.files_for_cluster; search reuses
 search_mod.search with the same read-only connection.
 """
 
+import logging
 from pathlib import Path
 from typing import Optional
 
 from rich.text import Text
+
+logger = logging.getLogger("reqlex")
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -19,16 +22,12 @@ from textual.widgets import Tree, DataTable, Header, Footer, Input
 from . import config
 from .db import Store
 from .embedder import LocalEmbedder
-from .tree import (
-    load_tree,
-    _label_of,
-    _descendant_file_count,
-    _truncate_words,
-)
-from .search_mod import search as semantic_search
+from .tree import load_tree, rich_label, ClusterNode, _label_of
+from .semantic_search import semantic_search
+from .clusterer import Labeler
 
 
-def _fmt_size(n) -> str:
+def _fmt_size(n: Optional[int]) -> str:
     if n is None:
         return "-"
     size = float(n)
@@ -62,8 +61,13 @@ class BrowseApp(App):
         self._embedder = None  # lazy: only loaded on first search (avoids slow start)
         self._current_paths: list[str] = []
 
-    @property
-    def embedder(self):
+    def ensure_embedder(self) -> LocalEmbedder:
+        """Lazily construct and cache the embedding model on first use.
+
+        Kept as an explicit method (not a property) so the model download/load
+        side effect is visible at the call site rather than hidden behind a
+        plain attribute access.
+        """
         if self._embedder is None:
             self._embedder = LocalEmbedder(config.EMBEDDING_MODEL)
         return self._embedder
@@ -85,19 +89,10 @@ class BrowseApp(App):
             self._show_cluster_files(self.roots[0])
 
     # -- tree building -----------------------------------------------------
-    def _node_label(self, node: dict) -> Text:
-        t = Text()
-        labeled = bool(node.get("label"))
-        t.append(
-            _truncate_words(_label_of(node), 60),
-            style="bold" if labeled else "red",
-        )
-        n = _descendant_file_count(node)
-        if n:
-            t.append(f"  ({n})", style="dim")
-        return t
+    def _node_label(self, node: ClusterNode) -> Text:
+        return rich_label(node, 60)
 
-    def _populate_tree(self, parent, nodes) -> None:
+    def _populate_tree(self, parent: "Tree", nodes: list[ClusterNode]) -> None:
         for n in nodes:
             child = parent.add(self._node_label(n), data={"kind": "cluster", "node": n})
             self._populate_tree(child, n["children"])
@@ -150,7 +145,7 @@ class BrowseApp(App):
         if not query:
             return
         results = semantic_search(
-            self.folder, self.embedder, query, top_k=50, store=self.store
+            self.folder, self.ensure_embedder(), query, top_k=50, store=self.store
         )
         self._show_search_results(query, results)
 
@@ -186,6 +181,7 @@ class BrowseApp(App):
             pyperclip.copy(path)
             copied = True
         except Exception:
+            logger.warning("Clipboard copy skipped: pyperclip is not installed.")
             copied = False
         self.sub_title = f"Selected: {path}"
         self.notify(
@@ -197,4 +193,4 @@ class BrowseApp(App):
         try:
             self.store.close()
         except Exception:
-            pass
+            logger.warning("Failed to close the Store on unmount.")

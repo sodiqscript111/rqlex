@@ -7,7 +7,9 @@ silently skip labeling.
 
 import json
 import logging
+import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -16,7 +18,11 @@ from . import config
 logger = logging.getLogger("reqlex")
 
 
-class OllamaUnavailable(RuntimeError):
+class LabelerUnavailable(RuntimeError):
+    """Raised by any Labeler backend when it cannot produce a label."""
+
+
+class OllamaUnavailable(LabelerUnavailable):
     pass
 
 
@@ -46,6 +52,12 @@ class OllamaLabeler:
         self.timeout = timeout
 
     def label(self, context: str) -> str:
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https"):
+            raise OllamaUnavailable(
+                f"Refusing to contact non-HTTP Ollama URL: {self.url!r}. "
+                "Only http/https endpoints are allowed."
+            )
         prompt = build_label_prompt(context)
         payload = json.dumps(
             {"model": self.model, "prompt": prompt, "stream": False}
@@ -53,15 +65,24 @@ class OllamaLabeler:
         req = urllib.request.Request(
             self.url, data=payload, headers={"Content-Type": "application/json"}
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except urllib.error.URLError as exc:
+        # urllib honors the Windows registry proxy; force a direct connection
+        # and retry transient TLS/network errors.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        raw: str | None = None
+        last_exc: Exception | None = None
+        for _ in range(3):
+            try:
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                break
+            except (urllib.error.URLError, ssl.SSLError) as exc:
+                last_exc = exc
+        if raw is None:
             raise OllamaUnavailable(
-                f"Could not reach Ollama at {self.url}. Is it running? "
+                f"Could not reach Ollama at {self.url} after retries: {last_exc}. "
                 f"Start it with `ollama serve` and ensure model '{self.model}' "
-                f"is pulled (`ollama pull {self.model}`). Underlying error: {exc}"
-            ) from exc
+                f"is pulled (`ollama pull {self.model}`)."
+            ) from last_exc
 
         try:
             data = json.loads(raw)

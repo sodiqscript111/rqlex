@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import extractor, walker
-from .db import Store
+from .db import IndexedFile, Store
 
 logger = logging.getLogger("reqlex")
 
@@ -32,7 +32,7 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def index_folder(folder, embedder: Embedder) -> dict:
+def index_folder(folder: str | Path, embedder: Embedder) -> dict:
     store = Store(Path(folder))
     seen: set[str] = set()
     stats = {"indexed": 0, "reused": 0, "skipped_unchanged": 0, "skipped_unsupported": 0}
@@ -63,20 +63,24 @@ def index_folder(folder, embedder: Embedder) -> dict:
             content_hash = _sha256(text)
 
             # Phase 1: content-hash cache (paired with model).
-            cached = store.get_file_by_hash(content_hash, embedder.model_name)
+            cached = store.get_embedding_by_hash(content_hash, embedder.model_name)
             if cached is not None:
-                store.upsert_file(
-                    filepath, content_hash, extractor.file_type_of(path),
-                    size, mtime, embedder.model_name, cached,
-                )
+                store.upsert_file(IndexedFile(
+                    filepath=filepath, content_hash=content_hash,
+                    file_type=extractor.file_type_of(path),
+                    size_bytes=size, last_modified=mtime,
+                    embedding_model=embedder.model_name, embedding=cached,
+                ))
                 stats["reused"] += 1
                 continue
 
             embedding = embedder.embed_one(text)
-            store.upsert_file(
-                filepath, content_hash, extractor.file_type_of(path),
-                size, mtime, embedder.model_name, embedding,
-            )
+            store.upsert_file(IndexedFile(
+                filepath=filepath, content_hash=content_hash,
+                file_type=extractor.file_type_of(path),
+                size_bytes=size, last_modified=mtime,
+                embedding_model=embedder.model_name, embedding=embedding,
+            ))
             stats["indexed"] += 1
     finally:
         # Drop files that no longer exist on disk.

@@ -3,12 +3,13 @@
 import click
 import sys
 from pathlib import Path
+from typing import Optional
 
-from . import config, exporter, search_mod, tree as tree_mod
-from .clusterer import run_clustering
+from . import config, exporter, semantic_search as search_mod, tree as tree_mod
+from .clusterer import Labeler, run_clustering
 from .embedder import LocalEmbedder
 from .indexer import index_folder
-from .labeler import OllamaLabeler, OllamaUnavailable
+from .labeler import LabelerUnavailable, OllamaLabeler, OllamaUnavailable
 from .openai_labeler import OpenAIUnavailable
 from .logutil import get_logger, setup_logging
 
@@ -17,7 +18,9 @@ def _embedder() -> LocalEmbedder:
     return LocalEmbedder(config.EMBEDDING_MODEL)
 
 
-def _build_labeler(labeler: str, model: str | None, openai_key: str | None):
+def _build_labeler(
+    labeler: str, model: str | None, openai_key: str | None
+) -> Optional[Labeler]:
     """Construct a Labeler from CLI choices, or None for 'none'/'--no-label'.
 
     Raises click.ClickException on misconfiguration (e.g. missing OpenAI key),
@@ -56,7 +59,7 @@ def cli(verbose: bool):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
-        pass
+        get_logger().warning("Could not reconfigure stdout/stderr to UTF-8.")
     setup_logging(verbose)
 
 
@@ -100,7 +103,7 @@ def cluster(folder: str, threshold: float, labeler: str, model: str | None,
     lab = _build_labeler("none" if no_label else labeler, model, openai_key)
     try:
         stats = run_clustering(Path(folder), lab, threshold)
-    except (OllamaUnavailable, OpenAIUnavailable) as exc:
+    except LabelerUnavailable as exc:
         raise click.ClickException(str(exc)) from exc
 
     click.echo(
@@ -137,7 +140,11 @@ def organize(folder: str, threshold: float, labeler: str, model: str | None,
         f"Indexed {Path(folder)}: {idx['indexed']} embedded, {idx['reused']} reused, "
         f"{idx['skipped_unchanged']} unchanged, {idx['skipped_unsupported']} unsupported."
     )
-    if idx["indexed"] == 0 and idx["reused"] == 0:
+    if (
+        idx["indexed"] == 0
+        and idx["reused"] == 0
+        and idx["skipped_unchanged"] == 0
+    ):
         click.echo("No embeddable files found in this folder.")
         return
 
@@ -145,7 +152,7 @@ def organize(folder: str, threshold: float, labeler: str, model: str | None,
     lab = _build_labeler("none" if no_label else labeler, model, openai_key)
     try:
         stats = run_clustering(Path(folder), lab, threshold)
-    except (OllamaUnavailable, OpenAIUnavailable) as exc:
+    except LabelerUnavailable as exc:
         raise click.ClickException(str(exc)) from exc
 
     click.echo(
@@ -195,7 +202,7 @@ def tree(folder: str, top_level: bool, width: int, use_ascii: bool):
 def search(query: str, folder: str, top_k: int):
     """Embed QUERY and return the top-ranked file paths."""
     embedder = _embedder()
-    results = search_mod.search(Path(folder), embedder, query, top_k)
+    results = search_mod.semantic_search(Path(folder), embedder, query, top_k)
     if not results:
         click.echo("No matches (or nothing indexed).")
         return

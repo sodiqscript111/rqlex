@@ -8,13 +8,17 @@ is supplied at call time and is never stored in source.
 
 import json
 import logging
+import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from .labeler import LabelerUnavailable
 
 logger = logging.getLogger("reqlex")
 
 
-class OpenAIUnavailable(RuntimeError):
+class OpenAIUnavailable(LabelerUnavailable):
     pass
 
 
@@ -54,6 +58,12 @@ class OpenAILabeler:
                 "max_tokens": 64,
             }
         ).encode("utf-8")
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https"):
+            raise OpenAIUnavailable(
+                f"Refusing to contact non-HTTP OpenAI URL: {self.url!r}. "
+                "Only http/https endpoints are allowed."
+            )
         req = urllib.request.Request(
             self.url,
             data=payload,
@@ -62,13 +72,23 @@ class OpenAILabeler:
                 "Authorization": f"Bearer {self.api_key}",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except urllib.error.URLError as exc:
+        # urllib honors the Windows registry proxy (not just env vars); force a
+        # direct connection and retry transient TLS/network errors.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        raw: str | None = None
+        last_exc: Exception | None = None
+        for _ in range(3):
+            try:
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                break
+            except (urllib.error.URLError, ssl.SSLError) as exc:
+                last_exc = exc
+        if raw is None:
             raise OpenAIUnavailable(
-                f"OpenAI API request failed: {exc}. Check the key, model, and network."
-            ) from exc
+                f"OpenAI API request failed after retries: {last_exc}. "
+                "Check the key, model, network, and any system proxy interfering with TLS."
+            ) from last_exc
 
         try:
             data = json.loads(raw)

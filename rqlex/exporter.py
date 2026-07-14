@@ -1,7 +1,11 @@
 """Export the cluster tree to JSON or Markdown."""
 
 import json
+import os
+import tempfile
 from pathlib import Path
+
+import click
 
 from .tree import load_tree
 
@@ -36,7 +40,7 @@ def to_markdown(roots: list[dict]) -> str:
     return "\n".join(out)
 
 
-def export(folder, fmt: str, output: str) -> str:
+def export(folder: str | Path, fmt: str, output: str) -> str:
     from .db import Store
 
     store = Store(Path(folder))
@@ -52,5 +56,14 @@ def export(folder, fmt: str, output: str) -> str:
     else:
         raise ValueError(f"Unsupported format: {fmt}")
 
-    Path(output).write_text(content, encoding="utf-8")
+    out_path = Path(output)
+    try:
+        # Write to a temp file in the same directory, then atomically replace,
+        # so a failure (disk full, permission denied) never truncates output.
+        fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, out_path)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot write export to {output}: {exc}") from exc
     return content
